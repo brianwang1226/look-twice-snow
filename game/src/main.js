@@ -1,6 +1,5 @@
-// Look Twice: Second Glance — boot, game loop, actions and saved progress.
-// A spot-the-difference hunt across seven hand-drawn picture pairs, with
-// blink-compare: hold B and both panels flicker between original and twin.
+// Boot and wiring for Look Twice: Second Glance — seven picture pairs,
+// blink-compare on B, saved stars and best scores between visits.
 import { H, PANEL, W } from './config.js';
 import { LEVELS } from './scenes.js';
 import { createGame, level, startLevel, tapPanel, tick, useHint } from './world.js';
@@ -12,142 +11,190 @@ import { isMuted, setMuted, sfx } from './audio.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const status = document.getElementById('status');
-const params = new URLSearchParams(location.search);
-const shot = params.get('shot');
+const statusLine = document.getElementById('status');
+const shotName = new URLSearchParams(location.search).get('shot');
 
 const g = createGame('classic');
 const ui = {
-  mouse: { x: -99, y: -99 }, mousePanel: -1, zoom: false, reveal: false,
-  muted: false, blink: false, blinkHold: false,
+  mouse: { x: -99, y: -99 },
+  mousePanel: -1,
+  zoom: false,
+  reveal: false,
+  muted: false,
+  blink: false,
+  blinkHold: false,
 };
 
-// --- saved progress (best effort; the game plays fine without it) ---
 const SAVE_KEY = 'look-twice-second-glance-save-v1';
-function save() {
+function persist() {
   try {
     localStorage.setItem(SAVE_KEY, JSON.stringify({
-      unlocked: g.unlocked, stars: g.stars, best: g.best,
-      totalScore: g.totalScore, difficulty: g.difficulty, muted: ui.muted,
+      unlocked: g.unlocked,
+      stars: g.stars,
+      best: g.best,
+      totalScore: g.totalScore,
+      difficulty: g.difficulty,
+      muted: ui.muted,
     }));
-  } catch { /* private mode etc. — play on */ }
+  } catch { /* storage unavailable: play on without saving */ }
 }
-function load() {
+function restore() {
   try {
-    const s = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
-    if (!s) return;
-    g.unlocked = Math.max(1, Math.min(LEVELS.length, s.unlocked || 1));
-    g.stars = s.stars || {}; g.best = s.best || {};
-    g.totalScore = s.totalScore || 0;
-    if (s.difficulty) g.difficulty = s.difficulty;
-    ui.muted = !!s.muted; setMuted(ui.muted);
-  } catch { /* corrupted save — start fresh */ }
+    const saved = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null');
+    if (!saved) return;
+    g.unlocked = Math.max(1, Math.min(LEVELS.length, saved.unlocked || 1));
+    g.stars = saved.stars || {};
+    g.best = saved.best || {};
+    g.totalScore = saved.totalScore || 0;
+    if (saved.difficulty) g.difficulty = saved.difficulty;
+    ui.muted = Boolean(saved.muted);
+    setMuted(ui.muted);
+  } catch { /* corrupted save: start fresh */ }
 }
-load();
+restore();
 
-// --- offscreen panels, repainted each frame so scenes can breathe ---
+// Two offscreen panels, repainted every frame so scenes can breathe.
 const panels = [0, 1].map(() => {
   const cv = document.createElement('canvas');
-  cv.width = PANEL.w; cv.height = PANEL.h;
+  cv.width = PANEL.w;
+  cv.height = PANEL.h;
   return cv;
 });
 function paintPanels(t) {
-  const lv = g.screen === 'title' ? LEVELS[1] : level(g);   // snow demo on title
-  paintScene(panels[0].getContext('2d'), lv, 'left', t);
-  paintScene(panels[1].getContext('2d'), lv, 'right', t);
+  const shown = g.screen === 'title' ? LEVELS[1] : level(g);
+  paintScene(panels[0].getContext('2d'), shown, 'left', t);
+  paintScene(panels[1].getContext('2d'), shown, 'right', t);
 }
 
 function announce() {
-  if (!status) return;
-  status.textContent = g.screen === 'play'
+  if (!statusLine) return;
+  statusLine.textContent = g.screen === 'play'
     ? `${level(g).name}: ${level(g).diffs.length - g.found.size} differences still hiding. ${g.message}`
     : `Look Twice Second Glance — ${g.screen}`;
 }
 
-// --- actions from buttons, taps and keys ---
+function beginRound(index) {
+  startLevel(g, index);
+  ui.reveal = false;
+  ui.blink = false;
+  ui.blinkHold = false;
+}
+
+// Every button, tap and key funnels through here.
 function act(id, arg) {
   if (id === 'tap') {
-    const before = g.screen;
-    const result = tapPanel(g, arg.panel, arg.x, arg.y);
-    if (result === 'found') sfx.find(g.streak);
-    else if (result === 'wrong') sfx.wrong();
-    else if (result === 'already') sfx.already();
-    if (before === 'play' && g.screen !== 'play') {
-      if (g.screen === 'timeup') sfx.timeup(); else sfx.complete();
-      save();
+    const wasPlaying = g.screen === 'play';
+    const outcome = tapPanel(g, arg.panel, arg.x, arg.y);
+    if (outcome === 'found') sfx.find(g.streak);
+    else if (outcome === 'wrong') sfx.wrong();
+    else if (outcome === 'already') sfx.already();
+    if (wasPlaying && g.screen !== 'play') {
+      if (g.screen === 'timeup') sfx.timeup();
+      else sfx.complete();
+      persist();
     }
     announce();
     return;
   }
-  if (id === 'blinkHold') {          // holding B (or losing focus) — no sound spam
-    ui.blinkHold = !!arg && g.screen === 'play';
+  if (id === 'blinkHold') {
+    ui.blinkHold = Boolean(arg) && g.screen === 'play';
     return;
   }
   if (id.startsWith('level:')) {
-    const i = Number(id.slice(6));
-    if (i < g.unlocked) { g.levelIndex = i; sfx.click(); startLevel(g, i); ui.reveal = false; ui.blink = false; }
-    else sfx.wrong();
+    const index = Number(id.slice('level:'.length));
+    if (index < g.unlocked) {
+      g.levelIndex = index;
+      sfx.click();
+      beginRound(index);
+    } else {
+      sfx.wrong();
+    }
     announce();
     return;
   }
   if (id.startsWith('diff:')) {
-    g.difficulty = id.slice(5); sfx.click(); save();
+    g.difficulty = id.slice('diff:'.length);
+    sfx.click();
+    persist();
     return;
   }
-  switch (id) {
-    case 'play': sfx.click(); startLevel(g, Math.min(g.levelIndex, g.unlocked - 1)); ui.reveal = false; ui.blink = false; break;
-    case 'hint': if (useHint(g)) sfx.hint(); else sfx.already(); break;
-    case 'zoom': ui.zoom = !ui.zoom; sfx.click(); break;
-    case 'blink': ui.blink = !ui.blink; sfx.blink(); break;
-    case 'pause':
+  const actions = {
+    play: () => { sfx.click(); beginRound(Math.min(g.levelIndex, g.unlocked - 1)); },
+    hint: () => { if (useHint(g)) sfx.hint(); else sfx.already(); },
+    zoom: () => { ui.zoom = !ui.zoom; sfx.click(); },
+    blink: () => { ui.blink = !ui.blink; sfx.blink(); },
+    pause: () => {
       if (g.screen === 'play') g.screen = 'paused';
       else if (g.screen === 'paused') g.screen = 'play';
-      sfx.click(); break;
-    case 'resume': g.screen = 'play'; sfx.click(); break;
-    case 'restart': case 'replay':
-      sfx.click(); startLevel(g, g.levelIndex); ui.reveal = false; ui.blink = false; break;
-    case 'next':
-      sfx.click(); startLevel(g, Math.min(LEVELS.length - 1, g.levelIndex + 1));
-      ui.reveal = false; ui.blink = false; break;
-    case 'levels': case 'levels2': g.screen = 'title'; ui.reveal = false; ui.blink = false; sfx.click(); save(); break;
-    case 'reveal': ui.reveal = !ui.reveal; sfx.hint(); break;
-    case 'mute':
-      ui.muted = !ui.muted; setMuted(ui.muted);
+      sfx.click();
+    },
+    resume: () => { g.screen = 'play'; sfx.click(); },
+    restart: () => { sfx.click(); beginRound(g.levelIndex); },
+    replay: () => { sfx.click(); beginRound(g.levelIndex); },
+    next: () => {
+      sfx.click();
+      beginRound(Math.min(LEVELS.length - 1, g.levelIndex + 1));
+    },
+    levels: () => {
+      g.screen = 'title';
+      ui.reveal = false;
+      ui.blink = false;
+      sfx.click();
+      persist();
+    },
+    levels2: () => {
+      g.screen = 'title';
+      ui.reveal = false;
+      ui.blink = false;
+      sfx.click();
+      persist();
+    },
+    reveal: () => { ui.reveal = !ui.reveal; sfx.hint(); },
+    mute: () => {
+      ui.muted = !ui.muted;
+      setMuted(ui.muted);
       if (!ui.muted) sfx.click();
-      save(); break;
-    default: break;
-  }
+      persist();
+    },
+  };
+  if (actions[id]) actions[id]();
   announce();
 }
 attachInput(canvas, g, ui, act);
 
-// --- canvas sizing: fixed 1280x800 stage, scaled to fit any screen ---
-canvas.width = W; canvas.height = H;
-function resize() {
+canvas.width = W;
+canvas.height = H;
+function fitStage() {
   const scale = Math.min(innerWidth / W, innerHeight / H);
   canvas.style.width = `${Math.floor(W * scale)}px`;
   canvas.style.height = `${Math.floor(H * scale)}px`;
 }
-addEventListener('resize', resize);
-resize();
+addEventListener('resize', fitStage);
+fitStage();
 
-// --- screenshot staging: frozen clock, exact scene ---
-if (shot && applyShot(g, shot)) {
-  const t = 2.4;
-  paintPanels(t);
-  drawGame(ctx, g, ui, panels, t);
-  document.title = `Look Twice Second Glance — ${shot}`;
+if (shotName && applyShot(g, shotName)) {
+  const frozen = 2.4;
+  paintPanels(frozen);
+  drawGame(ctx, g, ui, panels, frozen);
+  document.title = `Look Twice Second Glance — ${shotName}`;
 } else {
-  let last = performance.now(), lastTickSecond = -1;
+  let previous = performance.now();
+  let lastTickSecond = -1;
   const frame = (now) => {
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    const before = g.screen;
+    const dt = Math.min(0.05, (now - previous) / 1000);
+    previous = now;
+    const wasPlaying = g.screen === 'play';
     tick(g, dt);
-    if (before === 'play' && g.screen === 'timeup') { sfx.timeup(); save(); }
+    if (wasPlaying && g.screen === 'timeup') {
+      sfx.timeup();
+      persist();
+    }
     if (g.screen === 'play' && g.timeLeft <= 10.5) {
-      const s = Math.ceil(g.timeLeft);
-      if (s !== lastTickSecond) { lastTickSecond = s; sfx.tick(); }
+      const second = Math.ceil(g.timeLeft);
+      if (second !== lastTickSecond) {
+        lastTickSecond = second;
+        sfx.tick();
+      }
     }
     const t = now / 1000;
     paintPanels(t);
@@ -158,5 +205,4 @@ if (shot && applyShot(g, shot)) {
 }
 announce();
 
-// exposed for the headless playtest (harmless in play)
 window.__lookTwice = { g, ui, act, isMuted };
